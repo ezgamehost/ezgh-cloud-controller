@@ -222,23 +222,27 @@ func TestSandboxLBWaitsForOldGenerationToDrain(t *testing.T) {
 }
 
 func TestSandboxLBRefusedLeaseNeverFallsBack(t *testing.T) {
-	v := reservedBackend()
-	ordinary := pod("worker", "10.0.0.7", true, map[string]corev1.ConditionStatus{GateType("web"): ""})
-	v.slice.Endpoints = append(v.slice.Endpoints, slice("ordinary", discoveryv1.AddressTypeIPv4, "http", 8080, ep{ip: ordinary.Status.PodIP, pod: ordinary.Name}).Endpoints...)
-	f, r, st := v.setup(t, ordinary)
-	f.fail["POST /target-groups/"+st.Groups["u1/http"]+"/targets"] = [2]string{"409", "sandbox_lease_unavailable"}
-	if _, err := r.Reconcile(ctx, webKey); ezghclient.Code(err) != "sandbox_lease_unavailable" || len(f.targets) != 1 || gateStatus(t, r, "app") == corev1.ConditionTrue {
-		t.Fatal(err, f.log())
-	}
-	for _, target := range f.targets {
-		if target.Sandbox != nil || target.PrivateIPv4 != ordinary.Status.PodIP {
-			t.Fatal(target)
-		}
-		target.State = "healthy"
-	}
-	f.fail["POST /target-groups/"+st.Groups["u1/http"]+"/targets"] = [2]string{"409", "sandbox_lease_unavailable"}
-	if _, err := r.Reconcile(ctx, webKey); ezghclient.Code(err) != "sandbox_lease_unavailable" || gateStatus(t, r, "worker") != corev1.ConditionTrue || gateStatus(t, r, "app") == corev1.ConditionTrue {
-		t.Fatal(err, f.log())
+	for _, refusal := range [][2]string{{"409", "sandbox_lease_unavailable"}, {"400", "invalid_request"}, {"403", "access_denied"}, {"409", "vpc_mismatch"}} {
+		t.Run(refusal[1], func(t *testing.T) {
+			v := reservedBackend()
+			ordinary := pod("worker", "10.0.0.7", true, map[string]corev1.ConditionStatus{GateType("web"): ""})
+			v.slice.Endpoints = append(v.slice.Endpoints, slice("ordinary", discoveryv1.AddressTypeIPv4, "http", 8080, ep{ip: ordinary.Status.PodIP, pod: ordinary.Name}).Endpoints...)
+			f, r, st := v.setup(t, ordinary)
+			f.fail["POST /target-groups/"+st.Groups["u1/http"]+"/targets"] = refusal
+			if _, err := r.Reconcile(ctx, webKey); ezghclient.Code(err) != refusal[1] || len(f.targets) != 1 || gateStatus(t, r, "app") == corev1.ConditionTrue {
+				t.Fatal(err, f.log())
+			}
+			for _, target := range f.targets {
+				if target.Sandbox != nil || target.PrivateIPv4 != ordinary.Status.PodIP {
+					t.Fatal(target)
+				}
+				target.State = "healthy"
+			}
+			f.fail["POST /target-groups/"+st.Groups["u1/http"]+"/targets"] = refusal
+			if _, err := r.Reconcile(ctx, webKey); ezghclient.Code(err) != refusal[1] || gateStatus(t, r, "worker") != corev1.ConditionTrue || gateStatus(t, r, "app") == corev1.ConditionTrue {
+				t.Fatal(err, f.log())
+			}
+		})
 	}
 }
 

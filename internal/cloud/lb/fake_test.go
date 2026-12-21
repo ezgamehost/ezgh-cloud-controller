@@ -77,7 +77,7 @@ func (f *fakeEZGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for prefix, v := range f.fail {
 		if strings.HasPrefix(call, prefix) {
 			delete(f.fail, prefix)
-			status := map[string]int{"403": 403, "409": 409, "429": 429, "404": 404}[v[0]]
+			status := map[string]int{"400": 400, "403": 403, "409": 409, "429": 429, "404": 404}[v[0]]
 			msg := "refused"
 			if v[1] == "access_denied" {
 				msg = "This API key isn't allowed to lb.loadBalancers.create"

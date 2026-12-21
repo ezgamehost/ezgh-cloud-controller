@@ -3,6 +3,7 @@ package lb
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -178,6 +179,12 @@ func readyExceptLBGates(pod *corev1.Pod) bool {
 	return true
 }
 
+// A refusal to register one generation leaves its gate closed. Report the
+// original status after other targets, groups and gates have reconciled.
+type leaseRefusal struct{ error }
+
+func (e *leaseRefusal) Unwrap() error { return e.error }
+
 // SyncTargets makes group's targets want: it lists them, registers the missing ones (one call
 // each, privateIpv4 and port: D13), and deregisters the rest. It returns the group's targets as
 // they are now, for the gates. Draining targets still count toward lb-api's 500 per group, so a
@@ -227,13 +234,14 @@ func SyncTargets(ctx context.Context, c *ezghclient.Clients, cfg config.Config, 
 			generation = &t.Sandbox
 		}
 		made, err := c.LB.RegisterKubernetesTarget(ctx, cfg.Org, cfg.Project, group, t.Address, t.Port, generation)
-		switch ezghclient.Code(err) {
-		case "target_already_registered":
+		if ezghclient.Code(err) == "target_already_registered" {
 			continue
-		case "sandbox_lease_unavailable":
-			// The regional fence may win a race with this registration.
-			// Continue other endpoints without retrying this one by IP.
-			leaseErr = err
+		}
+		// This includes a disabled lease API rejecting the Sandbox field.
+		// Never retry by address alone. Throttling and group capacity are
+		// shared constraints, not per-generation refusals.
+		if e, ok := apiclient.AsError(err); ok && generation != nil && e.Status >= 400 && e.Status < 500 && e.Status != 408 && e.Status != 429 && e.Code != "target_limit" {
+			leaseErr = &leaseRefusal{err}
 			continue
 		}
 		if err != nil {
@@ -350,7 +358,7 @@ func (r *TargetsReconciler) Reconcile(ctx context.Context, req reconcile.Request
 			got, err := SyncTargets(ctx, r.Clients, cfg, b.Group, want)
 			if ezghclient.Code(err) == "target_limit" {
 				limited, res.RequeueAfter = true, drainWait
-			} else if ezghclient.Code(err) == "sandbox_lease_unavailable" {
+			} else if _, refused := errors.AsType[*leaseRefusal](err); refused {
 				// Report after reconciling the remaining groups and gates.
 				leaseErr = err
 			} else if err != nil {
