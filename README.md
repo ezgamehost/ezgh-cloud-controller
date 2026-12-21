@@ -37,6 +37,16 @@ templates omit the protected selector required by the `ezgh-sandbox` scheduler. 
 must report pending capacity as `SandboxPending` and stay out of the autoscaler's scheduler bypass
 list. The provider receives only a group and a size delta on scale-out.
 
+Services, Ingresses and Gateways share the IPv4 Pod target path. For a Sandbox address the
+controller checks the live reservation, Pod binding and selector, then verifies the EndpointSlice
+owner, Pod UID, Node name and resolved Service port. Registrations and health checks must match
+the complete Sandbox ID, Pod UID and attempt. An old target drains before a replacement can
+register. A refused lease leaves that Pod's gate closed while ordinary endpoints keep reconciling.
+
+Before enabling profiles, roll out the LB lease checks across the LB fleet and the admission
+guard on every control-plane member. The regional controller opens the lease before activation and
+waits for LB withdrawal before allowing reuse. A cloud-controller sync cannot authorize reuse.
+
 Related components: [ezgh-cni](https://github.com/ezgamehost/ezgh-cni) (pod networking),
 [ezgh-csi](https://github.com/ezgamehost/ezgh-csi) (storage),
 [ezgh-pod-identity](https://github.com/ezgamehost/ezgh-pod-identity) (workload credentials) and

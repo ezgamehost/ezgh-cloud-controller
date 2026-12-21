@@ -65,11 +65,19 @@ func Setup(env *run.Env, feeds ...Feed) error {
 	if err != nil {
 		return err
 	}
-	targets := &TargetsReconciler{Client: mgr.GetClient(), Clients: env.Clients, Config: env.Config, Recorder: rec, Backends: backends}
+	targets := &TargetsReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Clients: env.Clients, Config: env.Config, Recorder: rec, Backends: backends}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &discoveryv1.EndpointSlice{}, endpointAddressIndex, endpointAddresses); err != nil {
+		return err
+	}
 	b := ctrl.NewControllerManagedBy(mgr).Named("lb-targets").
 		For(&corev1.Service{}).
 		Watches(&discoveryv1.EndpointSlice{}, handler.EnqueueRequestsFromMapFunc(SliceService)).
-		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(PodGateServices))
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(targets.podServices)).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(targets.nodeServices), builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return sandboxNodeChanged(e.ObjectOld.(*corev1.Node), e.ObjectNew.(*corev1.Node))
+			},
+		}))
 	for _, f := range feeds {
 		b = b.Watches(f.Object, handler.EnqueueRequestsFromMapFunc(f.Services))
 	}

@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -15,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -33,10 +33,22 @@ const (
 	drainWait = 30 * time.Second
 )
 
-// Target is a pod address and port in a target group.
+// Target is a pod address and port in a target group. The zero Sandbox
+// identifies an ordinary endpoint. Reserved addresses always carry a lease.
 type Target struct {
 	Address string
 	Port    int
+	Sandbox lbapi.SandboxTarget
+}
+
+func (t Target) matches(have lbapi.KubernetesTarget) bool {
+	if t.Address != have.PrivateIPv4 || t.Port != ptrInt(have.Port) {
+		return false
+	}
+	if t.Sandbox == (lbapi.SandboxTarget{}) {
+		return have.Sandbox == nil
+	}
+	return have.Sandbox != nil && *have.Sandbox == t.Sandbox
 }
 
 // Backend is a target group fed from one of a Service's ports.
@@ -92,7 +104,7 @@ func ServiceBackends(_ context.Context, _ client.Reader, svc *corev1.Service) ([
 // Targets are the IPv4 endpoints of slices on the port named portName, sorted, at most MaxTargets,
 // and how many more there were.
 func Targets(eps []discoveryv1.EndpointSlice, portName string, pods map[string]*corev1.Pod) (want []Target, overflow int) {
-	want = eligible(eps, portName, pods)
+	want = eligible(eps, portName, pods, nil)
 	if len(want) > MaxTargets {
 		return want[:MaxTargets], len(want) - MaxTargets
 	}
@@ -102,7 +114,7 @@ func Targets(eps []discoveryv1.EndpointSlice, portName string, pods map[string]*
 // eligible is every IPv4 endpoint that should be a target, sorted. An endpoint is a target when it's ready, or when only readiness
 // gates of ours hold its pod back (else a gated pod could never become healthy). Terminating
 // endpoints are left out, so they're deregistered at once and drain for the group's delay.
-func eligible(eps []discoveryv1.EndpointSlice, portName string, pods map[string]*corev1.Pod) (want []Target) {
+func eligible(eps []discoveryv1.EndpointSlice, portName string, pods map[string]*corev1.Pod, reserved sandboxTargets) (want []Target) {
 	seen := map[Target]bool{}
 	for _, s := range eps {
 		if s.AddressType != discoveryv1.AddressTypeIPv4 {
@@ -121,10 +133,16 @@ func eligible(eps []discoveryv1.EndpointSlice, portName string, pods map[string]
 			if len(e.Addresses) == 0 || e.Conditions.Terminating != nil && *e.Conditions.Terminating {
 				continue
 			}
-			if e.Conditions.Ready != nil && !*e.Conditions.Ready && !onlyOurGates(e.TargetRef, pods) {
+			t := Target{Address: e.Addresses[0], Port: port}
+			if binding, leased := reserved[t.Address]; leased {
+				if binding == nil || !binding.accepts(&s, &e, portName, port) {
+					continue
+				}
+				t.Sandbox = binding.generation
+			} else if sandboxEndpoint(&e, pods) || e.Conditions.Ready != nil && !*e.Conditions.Ready && !onlyOurGates(e.TargetRef, pods) {
 				continue
 			}
-			seen[Target{Address: e.Addresses[0], Port: port}] = true
+			seen[t] = true
 		}
 	}
 	for t := range seen {
@@ -145,6 +163,10 @@ func onlyOurGates(ref *corev1.ObjectReference, pods map[string]*corev1.Pod) bool
 		return false
 	}
 	pod := pods[ref.Name]
+	return readyExceptLBGates(pod)
+}
+
+func readyExceptLBGates(pod *corev1.Pod) bool {
 	if pod.DeletionTimestamp != nil || conditionStatus(pod, corev1.ContainersReady) != corev1.ConditionTrue {
 		return false
 	}
@@ -160,27 +182,33 @@ func onlyOurGates(ref *corev1.ObjectReference, pods map[string]*corev1.Pod) bool
 // each, privateIpv4 and port: D13), and deregisters the rest. It returns the group's targets as
 // they are now, for the gates. Draining targets still count toward lb-api's 500 per group, so a
 // rollout at the cap can get 409 target_limit until they drain.
-func SyncTargets(ctx context.Context, c *ezghclient.Clients, cfg config.Config, group string, want []Target) ([]lbapi.Target, error) {
-	have, err := all(func(cursor string) (apiclient.Page[lbapi.Target], error) {
-		return c.LB.ListTargets(ctx, cfg.Org, cfg.Project, group, pageSize, cursor)
+func SyncTargets(ctx context.Context, c *ezghclient.Clients, cfg config.Config, group string, want []Target) ([]lbapi.KubernetesTarget, error) {
+	have, err := all(func(cursor string) (apiclient.Page[lbapi.KubernetesTarget], error) {
+		return c.LB.ListKubernetesTargets(ctx, cfg.Org, cfg.Project, group, pageSize, cursor)
 	})
 	if err != nil {
 		return nil, err
 	}
-	wanted := map[Target]bool{}
-	for _, t := range want {
-		wanted[t] = true
+	type addressPort struct {
+		address string
+		port    int
 	}
-	var out []lbapi.Target
-	present := map[Target]bool{}
+	wanted := map[addressPort]Target{}
+	for _, t := range want {
+		wanted[addressPort{t.Address, t.Port}] = t
+	}
+	var out []lbapi.KubernetesTarget
+	occupied := map[addressPort]bool{}
 	for _, t := range have {
-		k := Target{Address: t.PrivateIPv4, Port: ptrInt(t.Port)}
-		if wanted[k] && t.State != "draining" {
-			present[k] = true
-			out = append(out, t)
+		k := addressPort{t.PrivateIPv4, ptrInt(t.Port)}
+		// An old generation has to drain before the address can register
+		// again. Never count its health, even if the IP and port match.
+		occupied[k] = true
+		if t.State == "draining" {
 			continue
 		}
-		if t.State == "draining" {
+		if w, ok := wanted[k]; ok && w.matches(t) {
+			out = append(out, t)
 			continue
 		}
 		if _, err := c.LB.DeregisterTarget(ctx, cfg.Org, cfg.Project, group, t.ID); err != nil {
@@ -189,40 +217,49 @@ func SyncTargets(ctx context.Context, c *ezghclient.Clients, cfg config.Config, 
 			}
 		}
 	}
+	var leaseErr error
 	for _, t := range want {
-		if present[t] {
+		if occupied[addressPort{t.Address, t.Port}] {
 			continue
 		}
-		made, err := c.LB.RegisterTarget(ctx, cfg.Org, cfg.Project, group, lbapi.TargetCreate{PrivateIPv4: &t.Address, Port: &t.Port})
-		if ezghclient.Code(err) == "target_already_registered" {
+		var generation *lbapi.SandboxTarget
+		if t.Sandbox != (lbapi.SandboxTarget{}) {
+			generation = &t.Sandbox
+		}
+		made, err := c.LB.RegisterKubernetesTarget(ctx, cfg.Org, cfg.Project, group, t.Address, t.Port, generation)
+		switch ezghclient.Code(err) {
+		case "target_already_registered":
+			continue
+		case "sandbox_lease_unavailable":
+			// The regional fence may win a race with this registration.
+			// Continue other endpoints without retrying this one by IP.
+			leaseErr = err
 			continue
 		}
 		if err != nil {
 			return out, err
 		}
+		if !t.matches(*made) || made.TargetGroup != group {
+			return out, fmt.Errorf("lb-api returned a different target or Sandbox generation for group %s", group)
+		}
 		out = append(out, *made)
 	}
-	return out, nil
+	return out, leaseErr
 }
 
 // TargetsReconciler keeps the targets of every group fed from a Service, and its pods' gates.
 type TargetsReconciler struct {
-	Client   client.Client
-	Clients  *ezghclient.Clients
-	Config   func() (config.Config, error)
-	Recorder events.EventRecorder
-	Backends Backends
-	noted    notes
-	// verified holds groups found to carry the cluster's tag and their owner's. IDs aren't reused
-	// and only the cluster's Bot writes ezgh:kubernetes-* tags (D2), so a group is read once.
-	verified sync.Map // tgp_ → owner
+	Client    client.Client
+	APIReader client.Reader
+	Clients   *ezghclient.Clients
+	Config    func() (config.Config, error)
+	Recorder  events.EventRecorder
+	Backends  Backends
+	noted     notes
 }
 
-// ours reports whether b's group is the cluster's and b's owner's, reading it the first time.
+// ours verifies both ownership tags before touching a group's targets.
 func (r *TargetsReconciler) ours(ctx context.Context, cfg config.Config, b Backend) (bool, error) {
-	if v, ok := r.verified.Load(b.Group); ok && v == b.Owner {
-		return true, nil
-	}
 	tg, err := r.Clients.LB.GetTargetGroup(ctx, cfg.Org, cfg.Project, b.Group)
 	if err != nil {
 		if ezghclient.IsNotFound(err) {
@@ -236,7 +273,6 @@ func (r *TargetsReconciler) ours(ctx context.Context, cfg config.Config, b Backe
 			return false, nil
 		}
 	}
-	r.verified.Store(b.Group, b.Owner)
 	return true, nil
 }
 
@@ -263,8 +299,10 @@ func (r *TargetsReconciler) Reconcile(ctx context.Context, req reconcile.Request
 	if err != nil {
 		return reconcile.Result{}, err
 	}
-	health := map[string]map[string]string{}
-	capped := map[string]bool{}
+	health := map[string]map[gateTarget]string{}
+	capped := map[gateTarget]bool{}
+	var reserved sandboxTargets
+	var leaseErr error
 	var res reconcile.Result
 	if len(backends) > 0 {
 		cfg, err := r.Config()
@@ -295,22 +333,37 @@ func (r *TargetsReconciler) Reconcile(ctx context.Context, req reconcile.Request
 			}
 		}
 		backends = checked
+		if len(backends) > 0 {
+			reserved, err = r.sandboxTargets(ctx, &svc, cfg.Region)
+			if err != nil {
+				return reconcile.Result{}, err
+			}
+			reserved.fenceUnbound(pods)
+		}
 		for _, b := range backends {
-			ready := eligible(sl.Items, b.Port, byName)
+			ready := eligible(sl.Items, b.Port, byName, reserved)
 			want := ready[:min(len(ready), MaxTargets)]
 			for _, t := range ready[len(want):] {
-				capped[t.Address] = true
+				capped[gateTarget{t.Address, t.Sandbox}] = true
 			}
 			overflow = max(overflow, len(ready)-len(want))
 			got, err := SyncTargets(ctx, r.Clients, cfg, b.Group, want)
 			if ezghclient.Code(err) == "target_limit" {
 				limited, res.RequeueAfter = true, drainWait
+			} else if ezghclient.Code(err) == "sandbox_lease_unavailable" {
+				// Report after reconciling the remaining groups and gates.
+				leaseErr = err
 			} else if err != nil {
 				return run.Fail(r.Recorder, &svc, err)
+			} else if len(got) < len(want) {
+				// An old generation may still be draining, or registration
+				// raced a concurrent write. Re-list even for ungated Pods.
+				res.RequeueAfter = gatePoll
 			}
-			health[b.Group] = map[string]string{}
+			health[b.Group] = map[gateTarget]string{}
 			for _, t := range got {
-				health[b.Group][t.PrivateIPv4] = t.State
+				key := gateTarget{t.PrivateIPv4, ptr.Deref(t.Sandbox, lbapi.SandboxTarget{})}
+				health[b.Group][key] = t.State
 			}
 		}
 		msg := ""
@@ -330,9 +383,12 @@ func (r *TargetsReconciler) Reconcile(ctx context.Context, req reconcile.Request
 			cloudevents.Warn(r.Recorder, &svc, cloudevents.UnsupportedProtocol, "%s", msg)
 		}
 	}
-	pending, err := r.gates(ctx, req.Name, pods, backends, health, capped)
+	pending, err := r.gates(ctx, req.Name, pods, backends, health, capped, reserved)
 	if err != nil {
 		return reconcile.Result{}, err
+	}
+	if leaseErr != nil {
+		return run.Fail(r.Recorder, &svc, leaseErr)
 	}
 	if pending && (res.RequeueAfter == 0 || gatePoll < res.RequeueAfter) {
 		res.RequeueAfter = gatePoll

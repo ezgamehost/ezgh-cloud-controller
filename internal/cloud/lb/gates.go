@@ -22,7 +22,7 @@ func GateType(service string) string { return GatePrefix + service }
 // stay NotReady behind something that won't health-check them. A pod with no address yet stays
 // unset (the pod watch brings it back). It reports whether a targeted pod is still waiting, so
 // the caller reads the targets again.
-func (r *TargetsReconciler) gates(ctx context.Context, name string, pods []corev1.Pod, backends []Backend, health map[string]map[string]string, capped map[string]bool) (bool, error) {
+func (r *TargetsReconciler) gates(ctx context.Context, name string, pods []corev1.Pod, backends []Backend, health map[string]map[gateTarget]string, capped map[gateTarget]bool, reserved sandboxTargets) (bool, error) {
 	gate := corev1.PodConditionType(GateType(name))
 	pending := false
 	for i := range pods {
@@ -30,21 +30,23 @@ func (r *TargetsReconciler) gates(ctx context.Context, name string, pods []corev
 		if pod.DeletionTimestamp != nil || !hasGate(pod, gate) || conditionStatus(pod, gate) == corev1.ConditionTrue {
 			continue
 		}
-		ip := podIPv4(pod)
+		target, valid := reserved.gateTarget(pod)
 		var reason string
 		switch {
 		case len(backends) == 0:
 			reason = "NotLoadBalanced"
-		case ip == "" && len(pod.Status.PodIPs) > 0:
-			reason = "NoIPv4Address"
-		case ip == "":
+		case !valid:
 			continue
-		case capped[ip]:
+		case target.ip == "" && len(pod.Status.PodIPs) > 0:
+			reason = "NoIPv4Address"
+		case target.ip == "":
+			continue
+		case capped[target]:
 			reason = "TargetLimit"
 		default:
 			healthy, targeted := true, false
 			for _, b := range backends {
-				state, ok := health[b.Group][ip]
+				state, ok := health[b.Group][target]
 				healthy, targeted = healthy && state == "healthy", targeted || ok
 			}
 			if !healthy {
@@ -66,7 +68,8 @@ func (r *TargetsReconciler) gates(ctx context.Context, name string, pods []corev
 		}
 		// Strategic merge on the status subresource: only this condition is sent, so the
 		// kubelet's own conditions are never overwritten from a stale copy.
-		if err := r.Client.Status().Patch(ctx, pod, client.StrategicMergeFrom(orig)); client.IgnoreNotFound(err) != nil {
+		// Require this version so a replacement Pod cannot inherit health.
+		if err := r.Client.Status().Patch(ctx, pod, client.StrategicMergeFrom(orig, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
 			return pending, err
 		}
 	}

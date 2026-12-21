@@ -78,7 +78,7 @@ func TestForgedTargetGroupIgnored(t *testing.T) {
 	s := slice("a", discoveryv1.AddressTypeIPv4, "http", 8080, ep{ip: "10.0.0.9", pod: "a", ready: true})
 	s.Labels = map[string]string{discoveryv1.LabelServiceName: "copy"}
 	r, rec := reconciler(t, c, other, &s)
-	tr := &TargetsReconciler{Client: r.Client, Clients: c, Config: r.Config, Recorder: rec, Backends: Backends{ServiceBackends}}
+	tr := &TargetsReconciler{Client: r.Client, APIReader: r.Client, Clients: c, Config: r.Config, Recorder: rec, Backends: Backends{ServiceBackends}}
 	f.reset()
 	if _, err := tr.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "shop", Name: "copy"}}); err != nil {
 		t.Fatal(err)

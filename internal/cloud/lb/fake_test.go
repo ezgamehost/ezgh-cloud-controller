@@ -28,7 +28,7 @@ type fakeEZGH struct {
 	lbs       map[string]*lbapi.LoadBalancer
 	listeners map[string]*lbapi.Listener
 	groups    map[string]*lbapi.TargetGroup
-	targets   map[string]*lbapi.Target
+	targets   map[string]*lbapi.KubernetesTarget
 	pips      map[string]*networkapi.IPv4Address
 	pipGets   int // GET /ipv4-addresses/{id}
 	ops       map[string]*lbapi.Operation
@@ -39,11 +39,13 @@ type fakeEZGH struct {
 	fail map[string][2]string
 	// lbStatus is what a new load balancer's status is.
 	lbStatus string
+	// omitLease simulates an incompatible registration response.
+	omitLease bool
 }
 
 func newFake(t *testing.T) (*fakeEZGH, *ezghclient.Clients) {
 	f := &fakeEZGH{lbs: map[string]*lbapi.LoadBalancer{}, listeners: map[string]*lbapi.Listener{}, groups: map[string]*lbapi.TargetGroup{},
-		targets: map[string]*lbapi.Target{}, pips: map[string]*networkapi.IPv4Address{}, ops: map[string]*lbapi.Operation{}, fail: map[string][2]string{}, lbStatus: "active"}
+		targets: map[string]*lbapi.KubernetesTarget{}, pips: map[string]*networkapi.IPv4Address{}, ops: map[string]*lbapi.Operation{}, fail: map[string][2]string{}, lbStatus: "active"}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
 	return f, ezghclient.NewAt(apiKey("ezgh_test"), "test", func(string) string { return srv.URL })
@@ -199,7 +201,7 @@ func (f *fakeEZGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.Method {
 		case "GET":
-			var ts []lbapi.Target
+			var ts []lbapi.KubernetesTarget
 			for _, t := range f.targets {
 				if t.TargetGroup == seg[1] {
 					ts = append(ts, *t)
@@ -214,7 +216,11 @@ func (f *fakeEZGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			port := num("port")
-			t := &lbapi.Target{ID: f.id("tgt"), TargetGroup: seg[1], PrivateIPv4: str("privateIpv4"), Port: &port, State: "initial"}
+			t := &lbapi.KubernetesTarget{Target: lbapi.Target{ID: f.id("tgt"), TargetGroup: seg[1], PrivateIPv4: str("privateIpv4"), Port: &port, State: "initial"}}
+			if data, ok := body["sandbox"]; ok && !f.omitLease {
+				wire, _ := json.Marshal(data)
+				_ = json.Unmarshal(wire, &t.Sandbox)
+			}
 			f.targets[t.ID] = t
 			out(201, t)
 		case "DELETE":

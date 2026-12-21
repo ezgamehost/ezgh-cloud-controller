@@ -3,6 +3,7 @@ package lb
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -63,7 +64,7 @@ func TestTargetsReadyOnly(t *testing.T) {
 	got, over := Targets([]discoveryv1.EndpointSlice{slice("a", discoveryv1.AddressTypeIPv4, "http", 8080,
 		ep{ip: "10.0.0.3", pod: "c", ready: true}, ep{ip: "10.0.0.1", pod: "a", ready: false}, ep{ip: "10.0.0.2", pod: "b", ready: true, terminating: true},
 		ep{ip: "10.0.0.10", pod: "d", ready: true})}, "http", nil)
-	if over != 0 || fmt.Sprint(got) != "[{10.0.0.3 8080} {10.0.0.10 8080}]" {
+	if over != 0 || !slices.Equal(got, []Target{{Address: "10.0.0.3", Port: 8080}, {Address: "10.0.0.10", Port: 8080}}) {
 		t.Fatal(got, over)
 	}
 }
@@ -81,7 +82,7 @@ func TestRegistersPodsHeldOnlyByOwnGate(t *testing.T) {
 		eps = append(eps, ep{ip: p.Status.PodIP, pod: name})
 	}
 	got, _ := Targets([]discoveryv1.EndpointSlice{slice("a", discoveryv1.AddressTypeIPv4, "http", 80, eps...)}, "http", pods)
-	if fmt.Sprint(got) != "[{10.0.0.1 80} {10.0.0.2 80}]" {
+	if !slices.Equal(got, []Target{{Address: "10.0.0.1", Port: 80}, {Address: "10.0.0.2", Port: 80}}) {
 		t.Fatal(got)
 	}
 }
@@ -92,7 +93,7 @@ func TestPerTargetPort(t *testing.T) {
 		slice("b", discoveryv1.AddressTypeIPv4, "http", 9090, ep{ip: "10.0.0.2", pod: "b", ready: true}),
 		slice("c", discoveryv1.AddressTypeIPv4, "admin", 7000, ep{ip: "10.0.0.3", pod: "c", ready: true}),
 	}, "http", nil)
-	if fmt.Sprint(got) != "[{10.0.0.1 8080} {10.0.0.2 9090}]" {
+	if !slices.Equal(got, []Target{{Address: "10.0.0.1", Port: 8080}, {Address: "10.0.0.2", Port: 9090}}) {
 		t.Fatal(got)
 	}
 }
@@ -100,12 +101,12 @@ func TestPerTargetPort(t *testing.T) {
 func TestSyncTargetsDiff(t *testing.T) {
 	f, c := newFake(t)
 	g, _ := c.LB.CreateTargetGroup(ctx, "org_a", "prj_a", lbapi.TargetGroupCreate{Name: "g", VPC: "vpc_a", Port: 80})
-	if _, err := SyncTargets(ctx, c, testCfg, g.Slug, []Target{{"10.0.0.1", 80}, {"10.0.0.2", 80}}); err != nil {
+	if _, err := SyncTargets(ctx, c, testCfg, g.Slug, []Target{{Address: "10.0.0.1", Port: 80}, {Address: "10.0.0.2", Port: 80}}); err != nil {
 		t.Fatal(err)
 	}
 	f.reset()
 	f.fail["POST /target-groups/"+g.Slug+"/targets"] = [2]string{"409", "target_already_registered"}
-	got, err := SyncTargets(ctx, c, testCfg, g.Slug, []Target{{"10.0.0.2", 80}, {"10.0.0.3", 80}, {"10.0.0.4", 80}})
+	got, err := SyncTargets(ctx, c, testCfg, g.Slug, []Target{{Address: "10.0.0.2", Port: 80}, {Address: "10.0.0.3", Port: 80}, {Address: "10.0.0.4", Port: 80}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func TestSyncTargetsDiff(t *testing.T) {
 		t.Fatal(got)
 	}
 	f.reset()
-	if _, err := SyncTargets(ctx, c, testCfg, g.Slug, []Target{{"10.0.0.2", 80}, {"10.0.0.4", 80}}); err != nil || len(f.log()) != 0 {
+	if _, err := SyncTargets(ctx, c, testCfg, g.Slug, []Target{{Address: "10.0.0.2", Port: 80}, {Address: "10.0.0.4", Port: 80}}); err != nil || len(f.log()) != 0 {
 		t.Fatal(err, f.log())
 	}
 }
@@ -129,7 +130,7 @@ func targetsSetup(t *testing.T, svc *corev1.Service, objs ...client.Object) (*fa
 	data, _ := json.Marshal(st)
 	svc.Annotations = map[string]string{StateAnnotation: string(data)}
 	r, rec := reconciler(t, c, append(objs, svc)...)
-	return f, &TargetsReconciler{Client: r.Client, Clients: c, Config: func() (config.Config, error) { return testCfg, nil }, Recorder: rec, Backends: Backends{ServiceBackends}}, rec, st
+	return f, &TargetsReconciler{Client: r.Client, APIReader: r.Client, Clients: c, Config: func() (config.Config, error) { return testCfg, nil }, Recorder: rec, Backends: Backends{ServiceBackends}}, rec, st
 }
 
 func TestTargetsCapAt500(t *testing.T) {
