@@ -38,7 +38,7 @@ import (
 )
 
 // NodeGroupLabel is the label kubelet registers each node with (the node join facts).
-const NodeGroupLabel = "kubernetes.ezghcloud.com/node-group"
+const NodeGroupLabel = ccm.NodeGroupLabel
 
 // maxPods is every node's pod limit (the node join facts).
 const maxPods = 110
@@ -63,14 +63,25 @@ func (p *Provider) NodeGroups(context.Context, *NodeGroupsRequest) (*NodeGroupsR
 	return out, nil
 }
 
-// NodeGroupForNode is the node's group by its node-group label; an unknown one is id "", which
-// Cluster Autoscaler leaves alone.
+func asNode(n *ExternalGrpcNode) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: n.GetName(), Labels: n.GetLabels(), Annotations: n.GetAnnotations()},
+		Spec:       corev1.NodeSpec{ProviderID: n.GetProviderID()},
+	}
+}
+
+// NodeGroupForNode leaves unknown and reserved Nodes outside every group.
+// Even a partial Sandbox identity takes precedence over a node-group label.
 func (p *Provider) NodeGroupForNode(_ context.Context, req *NodeGroupForNodeRequest) (*NodeGroupForNodeResponse, error) {
+	n := asNode(req.GetNode())
+	if ccm.HasSandboxMarker(n) {
+		return &NodeGroupForNodeResponse{NodeGroup: &NodeGroup{}}, nil
+	}
 	cfg, err := config.Load(p.ConfigPath)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
-	if g, ok := cfg.NodeGroup(req.GetNode().GetLabels()[NodeGroupLabel]); ok {
+	if g, ok := cfg.NodeGroup(n.Labels[NodeGroupLabel]); ok {
 		return &NodeGroupForNodeResponse{NodeGroup: nodeGroup(g)}, nil
 	}
 	return &NodeGroupForNodeResponse{NodeGroup: &NodeGroup{}}, nil
@@ -135,6 +146,14 @@ func (p *Provider) NodeGroupDeleteNodes(ctx context.Context, req *NodeGroupDelet
 	if err != nil {
 		return nil, err
 	}
+	candidates := make([]string, len(req.Nodes))
+	for i, n := range req.Nodes {
+		id, err := ccm.InstanceID(asNode(n))
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		candidates[i] = id
+	}
 	asg, _, err := p.Clients.Compute.GetAutoscalingGroup(ctx, cfg.Org, cfg.Project, ng.AutoscalingGroup)
 	if err != nil {
 		return nil, apiStatus(err)
@@ -148,14 +167,10 @@ func (p *Provider) NodeGroupDeleteNodes(ctx context.Context, req *NodeGroupDelet
 		state[m.InstanceID] = m.State
 	}
 	var ids []string
-	for _, n := range req.Nodes {
-		id, err := ccm.InstanceID(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n.Name}, Spec: corev1.NodeSpec{ProviderID: n.ProviderID}})
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
+	for i, id := range candidates {
 		switch state[id] {
 		case "":
-			return nil, status.Errorf(codes.InvalidArgument, "node %s (%s) isn't a member of node group %s", n.Name, id, ng.ID)
+			return nil, status.Errorf(codes.InvalidArgument, "node %s (%s) isn't a member of node group %s", req.Nodes[i].GetName(), id, ng.ID)
 		case "retiring": // already on its way out, its desired already decremented
 		default:
 			ids = append(ids, id)
@@ -230,7 +245,11 @@ func (p *Provider) NodeGroupTemplateNodeInfo(ctx context.Context, req *NodeGroup
 	name := "template-" + strings.ReplaceAll(ng.ID, "_", "-")
 	labels := map[string]string{}
 	for k, v := range ng.Labels {
-		labels[k] = v
+		// A pending Sandbox Pod requires this selector. No ordinary group,
+		// even with a stale or invalid configuration, can satisfy it.
+		if k != ccm.SandboxLabel {
+			labels[k] = v
+		}
 	}
 	for k, v := range map[string]string{
 		NodeGroupLabel: ng.ID, corev1.LabelInstanceTypeStable: ng.InstanceType, corev1.LabelTopologyRegion: cfg.Region,
@@ -289,7 +308,15 @@ func (p *Provider) members(ctx context.Context, cfg config.Config, ng config.Nod
 	var all []computeapi.AutoscalingMember
 	_, err := apiclient.Paginate(ctx, "", true, func(ctx context.Context, cursor string) (apiclient.Page[computeapi.AutoscalingMember], error) {
 		return p.Clients.Compute.ListAutoscalingMembers(ctx, cfg.Org, cfg.Project, ng.AutoscalingGroup, 100, cursor)
-	}, func(page []computeapi.AutoscalingMember) error { all = append(all, page...); return nil })
+	}, func(page []computeapi.AutoscalingMember) error {
+		for _, member := range page {
+			if !ccm.IsInstanceID(member.InstanceID) {
+				return status.Errorf(codes.FailedPrecondition, "node group %s returned a member without a Compute instance ID", ng.ID)
+			}
+		}
+		all = append(all, page...)
+		return nil
+	})
 	return all, apiStatus(err)
 }
 

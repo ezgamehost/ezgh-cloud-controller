@@ -99,6 +99,11 @@ func (a *Approver) check(ctx context.Context, csr *certv1.CertificateSigningRequ
 	if !ok || !slices.Contains(csr.Spec.Groups, "system:nodes") {
 		return "the requester isn't a node (system:node:<name> in system:nodes)", nil
 	}
+	// Only the agent sees the authenticated host and attempt. A kubelet
+	// identity alone must never renew a Sandbox certificate past retirement.
+	if strings.HasPrefix(name, ccm.SandboxNodePrefix) {
+		return "Sandbox kubelets require authenticated agent bootstrap and renewal", nil
+	}
 	id, err := ccm.InstanceID(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}})
 	if err != nil {
 		return err.Error(), nil

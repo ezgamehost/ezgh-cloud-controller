@@ -14,15 +14,28 @@ the control plane and is leader-elected through a Lease named `kube-system/ezgh-
 
 | Subcommand | Purpose |
 | --- | --- |
-| `ccm` | Cloud controller manager (provider `ezgh`): node addresses, provider IDs, per-node volume limits and removal of deleted instances |
+| `ccm` | Sets node addresses, provider IDs and volume limits. Removes Compute Nodes when their instances are gone |
 | `lb` | EZGH Load Balancers for Services of type `LoadBalancer`, Ingress (IngressClass `ezgh`) and Gateway API v1.6 (GatewayClass `ezgh`), targeting pods directly with readiness gates |
-| `csr-approver` | Approves kubelet client and serving certificate requests after verifying the instance |
+| `csr-approver` | Approves Compute kubelet client and serving certificate requests after verifying the instance |
 | `autoscaler-provider` | Cluster Autoscaler `externalgrpc` cloud provider over EZGH autoscaling groups |
 
 The controllers act as the cluster's Bot with short-lived credentials from the control plane's
 local agent. They read the cluster's configuration from `/etc/ezgh/cloud.json` and
 `/etc/ezgh/kubeconfig/ezgh-cloud.conf`; set `EZGH_CLOUD_CONFIG`, `EZGH_CLOUD_KUBECONFIG` and
 `EZGH_CREDENTIALS_URL` to override them for local development. Logs are structured JSON.
+
+### Sandbox workers
+
+On clusters with Sandbox profiles, the control-plane agent pre-creates one cordoned Node per
+attempt. Its admission guard must protect the `sbx-` names, `ezgh-sandbox://<region>/sbx_<id>`
+provider IDs, Sandbox label, taint and reservation annotations before any worker joins. The CCM
+validates that reservation and uses only the two leased Node IPs and the hostname. The agent owns
+certificate issuance, renewal and retirement. A Kubernetes CSR cannot renew a Sandbox identity.
+
+The autoscaler excludes even partial Sandbox identities from node groups and scale-in. Its group
+templates omit the protected selector required by the `ezgh-sandbox` scheduler. That scheduler
+must report pending capacity as `SandboxPending` and stay out of the autoscaler's scheduler bypass
+list. The provider receives only a group and a size delta on scale-out.
 
 Related components: [ezgh-cni](https://github.com/ezgamehost/ezgh-cni) (pod networking),
 [ezgh-csi](https://github.com/ezgamehost/ezgh-csi) (storage),

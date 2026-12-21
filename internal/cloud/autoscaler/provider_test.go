@@ -323,3 +323,67 @@ func TestIncreaseSizeSpendLimit(t *testing.T) {
 		t.Fatal(err, f.patches)
 	}
 }
+
+func TestSandboxNeverJoinsOrScalesInAGroup(t *testing.T) {
+	p := newProvider(t, &fake{})
+	p.Clients = nil // reject mixed batches before looking up or changing any ASG
+	for name, change := range map[string]func(*ExternalGrpcNode){
+		"reserved Node name": func(n *ExternalGrpcNode) { n.Name = "sbx-123456789abc" },
+		"Sandbox provider ID": func(n *ExternalGrpcNode) {
+			n.ProviderID = "ezgh-sandbox://us-west-1/sbx_123456789abc"
+		},
+		"reserved label": func(n *ExternalGrpcNode) {
+			n.Labels["ezghcloud.com.node-restriction.kubernetes.io/sandbox"] = "true"
+		},
+		"partial reservation": func(n *ExternalGrpcNode) {
+			n.Annotations = map[string]string{"kubernetes.ezghcloud.com/sandbox-attempt": "1"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := node("ins_b")
+			n.Labels = map[string]string{NodeGroupLabel: "kng_a"}
+			change(n)
+			out, err := p.NodeGroupForNode(ctx, &NodeGroupForNodeRequest{Node: n})
+			if err != nil || out.NodeGroup == nil || out.NodeGroup.Id != "" {
+				t.Fatalf("group = %v, error = %v", out, err)
+			}
+			_, err = p.NodeGroupDeleteNodes(ctx, &NodeGroupDeleteNodesRequest{Id: "kng_a", Nodes: []*ExternalGrpcNode{node("ins_a"), n}})
+			if status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("mixed scale-in: %v", err)
+			}
+		})
+	}
+}
+
+func TestTemplateCannotMatchSandboxSelector(t *testing.T) {
+	p := newProvider(t, &fake{})
+	const key = "ezghcloud.com.node-restriction.kubernetes.io/sandbox"
+	data := strings.Replace(cloudJSON, `"team":"web"`, `"team":"web","`+key+`":"true"`, 1)
+	if err := os.WriteFile(p.ConfigPath, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := p.NodeGroupTemplateNodeInfo(ctx, &NodeGroupTemplateNodeInfoRequest{Id: "kng_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var template corev1.Node
+	if err := template.Unmarshal(out.NodeBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, marked := template.Labels[key]; marked || template.Labels["team"] != "web" {
+		t.Fatal(template.Labels)
+	}
+}
+
+func TestInvalidASGMembershipNeverInflatesCount(t *testing.T) {
+	for _, bad := range []string{"", "sbx_123456789abc"} {
+		f := &fake{desired: 3, members: []map[string]string{{"instanceId": "ins_a", "state": "inService"}, {"instanceId": bad, "state": "inService"}}}
+		p := newProvider(t, f)
+		if out, err := p.NodeGroupNodes(ctx, &NodeGroupNodesRequest{Id: "kng_a"}); status.Code(err) != codes.FailedPrecondition || out != nil {
+			t.Fatalf("reported non-instance %q in %v, %v", bad, out, err)
+		}
+		if _, err := p.NodeGroupDecreaseTargetSize(ctx, &NodeGroupDecreaseTargetSizeRequest{Id: "kng_a", Delta: -1}); status.Code(err) != codes.FailedPrecondition || len(f.writes) != 0 {
+			t.Fatalf("resized on incomplete membership: %v, %v", f.writes, err)
+		}
+	}
+}

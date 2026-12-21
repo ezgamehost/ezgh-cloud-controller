@@ -330,3 +330,23 @@ func TestOtherSignersIgnored(t *testing.T) {
 		t.Fatal(approved, err, len(rec.Events))
 	}
 }
+
+// Sandbox bootstrap and renewals need a fresh agent-side proof of the active
+// attempt. A perfectly formed kubelet CSR alone cannot obtain either leaf.
+func TestSandboxCSRRequiresAgentBootstrap(t *testing.T) {
+	const name = "sbx-3k9d0a1m2x7q"
+	for _, r := range []request{clientRequest(), servingRequest("10.0.1.5", "fd12:3456:789a:1::5")} {
+		t.Run(r.signer, func(t *testing.T) {
+			r.username = "system:node:" + name
+			r.subject.CommonName = r.username
+			if len(r.dns) > 0 {
+				r.dns = []string{name}
+			}
+			approved, rec, err := reconcileOnce(t, &world{refused: true}, r.object(t))
+			if approved || err != nil {
+				t.Fatalf("approved = %t, error = %v", approved, err)
+			}
+			pendingWith(t, rec, "Sandbox kubelets require authenticated agent bootstrap")
+		})
+	}
+}
