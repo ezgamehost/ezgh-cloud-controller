@@ -374,3 +374,6 @@ func (c *Client) debugf(format string, args ...any) {
 		fmt.Fprintf(c.Debug, "[%s] "+format+"\n", append([]any{c.Service}, args...)...)
 	}
 }
+
+// TmpCI only measures what a change here costs.
+func TmpCI() int { return 1 }
