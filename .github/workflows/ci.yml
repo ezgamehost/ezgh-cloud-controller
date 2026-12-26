@@ -1,10 +1,13 @@
 name: CI
 
-# Lint and tests on every pull request and push to main; nothing here has a secret or pushes.
+# Lint, builds and tests on every pull request and push to main; nothing here has a secret or pushes.
+# Each job keeps its own Go cache from main (they compile the dependencies differently): unchanged
+# packages neither compile nor test again. fresh.yml runs it all without a cache, twice a week.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,23 +22,49 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      # The runner's own Go fetches go.mod's exact version as a module, which the cache below keeps;
+      # setup-go would download it in every job.
+      - &toolchain
+        name: Go version
+        run: echo "GOTOOLCHAIN=go$(awk '$1 == "go" { print $2 }' go.mod)" >> "$GITHUB_ENV"
+      - &restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule'
         with:
-          go-version-file: go.mod
-      - name: gofmt
-        run: |
-          unformatted=$(gofmt -l .)
-          [ -z "$unformatted" ] || { echo "not gofmt-ed:"; echo "$unformatted"; exit 1; }
-      # service-template's pipeline vets and lints the vendored kit; here, what this repository owns
-      # and the kit packages it builds on.
-      - name: go vet
-        run: go vet $(go list ./... | grep -v /internal/kit/)
-      - name: staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 $(go list ./... | grep -v /internal/kit/)
-      - run: scripts/check-logging.sh
+          path: &cached |
+            ~/.cache/go-build
+            ~/.cache/staticcheck
+            ~/go/pkg/mod
+          key: go-v1-${{ github.job }}-${{ github.run_id }}
+          restore-keys: go-v1-${{ github.job }}-
+      - parallel:
+          # service-template's pipeline vets and lints the vendored kit; here, what this repository
+          # owns and the kit packages it builds on.
+          - name: go vet, staticcheck
+            run: |
+              mapfile -t packages < <(go list ./... | grep -v /internal/kit/)
+              go vet "${packages[@]}"
+              go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 "${packages[@]}"
+          - name: gofmt, logging
+            run: |
+              unformatted=$("$(go env GOROOT)/bin/gofmt" -l .)
+              [ -z "$unformatted" ] || { echo "not gofmt-ed:"; echo "$unformatted"; exit 1; }
+              scripts/check-logging.sh
+      # The unpacked modules are enough.
+      - &shrink
+        name: drop module archives
+        if: github.ref == 'refs/heads/main'
+        run: find ~/go/pkg/mod/cache/download -name '*.zip' -delete
+      - &save
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: *cached
+          key: go-v1-${{ github.job }}-${{ github.run_id }}
 
   arm64:
     # Releases ship arm64 binaries too: they must keep building.
@@ -43,27 +72,35 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-      - run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/...
+      - *checkout
+      - *toolchain
+      - *restore
+      - run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./cmd/...
+      - *shrink
+      - *save
 
   test:
     name: Tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
+      - *checkout
+      - *toolchain
+      - *restore
+      # Go reuses a test result only if the files the test read keep their mtime, which a checkout
+      # resets: derive it from the content instead.
+      - name: content mtimes
+        run: |
+          git ls-files -sz | python3 -c '
+          import os, sys
+          for e in sys.stdin.buffer.read().split(b"\0")[:-1]:
+              meta, path = e.split(b"\t", 1)
+              t = int(meta.split()[1][:7], 16)
+              os.utime(path, (t, t), follow_symlinks=False)'
       - name: go test -race
         # service-template's pipeline owns the vendored kit's tests.
         run: |
           mapfile -t packages < <(go list ./... | grep -v /internal/kit/)
           go test -race "${packages[@]}"
+      - *shrink
+      - *save
