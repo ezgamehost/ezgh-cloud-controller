@@ -59,7 +59,7 @@ Binaries for linux/amd64 and linux/arm64, with `SHA256SUMS`, are published on
 
 ## Building from source
 
-Requires Go 1.27.1 or later.
+Requires Go 1.27.5 or later.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux go build ./cmd/ezgh-cloud
